@@ -655,15 +655,21 @@ def tarik_api_apps_script() -> dict | None:
         token = str(st.secrets.get("APPS_SCRIPT_API_TOKEN", "")).strip()
         if not url or not token or "GANTI_DENGAN" in url:
             return None
-        resp = requests.post(url, json={"token": token}, timeout=15)
+        resp = requests.post(url, json={"token": token}, timeout=45)
         if resp.status_code != 200:
-            return None
+            return {"ok": False, "error": f"HTTP {resp.status_code}"}
         payload = resp.json()
         if not payload.get("ok"):
-            return None
+            return {"ok": False, "error": str(payload.get("error", "API ditolak"))}
         return payload
-    except Exception:
-        return None
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:60]}
+
+
+# Mengonversi kolom tanggal dari JSON Apps Script (UTC ISO) menjadi tanggal lokal WIB tanpa pergeseran hari
+def konversi_tanggal_wib(seri: pd.Series) -> pd.Series:
+    dt_utc = pd.to_datetime(seri, errors="coerce", utc=True)
+    return dt_utc.dt.tz_convert("Asia/Jakarta").dt.tz_localize(None).dt.normalize()
 
 
 # Membaca satu sheet Excel secara cepat menggunakan openpyxl mode baca
@@ -686,7 +692,7 @@ def bangun_data_dari_api(api_data: dict, rt_fallback: pd.DataFrame) -> dict | No
     if fs.empty or "tanggal" not in fs.columns or "omzet_bersih_rp" not in fs.columns:
         return None
 
-    fs["tanggal"] = pd.to_datetime(fs["tanggal"], errors="coerce")
+    fs["tanggal"] = konversi_tanggal_wib(fs["tanggal"])
     fs = fs.dropna(subset=["tanggal"]).copy()
     fs["nama_kurir"] = fs["kurir"].astype(str).str.strip()
     fs["nama_pengirim_clean"] = fs["nama_pengirim_clean"].astype(str).str.strip()
@@ -752,7 +758,7 @@ def bangun_data_dari_api(api_data: dict, rt_fallback: pd.DataFrame) -> dict | No
         if "ongkir_rp" in quar.columns:
             quar["ongkir_rp"] = pd.to_numeric(quar["ongkir_rp"], errors="coerce").fillna(0)
         if "tanggal" in quar.columns:
-            quar["tanggal_dt"] = pd.to_datetime(quar["tanggal"], errors="coerce")
+            quar["tanggal_dt"] = konversi_tanggal_wib(quar["tanggal"])
 
     dk = pd.DataFrame([{"kurir_key": i + 1, "nama_kurir": k, "kategori_segmen": k} for i, k in enumerate(URUTAN_KURIR)])
     ds = pd.DataFrame([{"shipper_key": peta_sk[n], "nama_pengirim_clean": n, "segmen_pengirim": peta_segmen[n]} for n in daftar_shipper])
@@ -760,10 +766,15 @@ def bangun_data_dari_api(api_data: dict, rt_fallback: pd.DataFrame) -> dict | No
     dl["layanan_key"] = dl.index + 1
 
     meta_raw = api_data.get("meta") or {}
+    raw_iso = str(meta_raw.get("last_sync_iso", ""))
+    try:
+        last_sync_wib = pd.to_datetime(raw_iso, utc=True).tz_convert("Asia/Jakarta").strftime("%Y-%m-%d %H:%M WIB")
+    except Exception:
+        last_sync_wib = raw_iso[:16].replace("T", " ") if raw_iso else "-"
     return {
         "meta": {
             "source": "Google Sheets (Batch API)",
-            "last_sync": str(meta_raw.get("last_sync_iso", "-"))[:16].replace("T", " "),
+            "last_sync": last_sync_wib,
             "api_connected": True,
         },
         "tx": df_tx,
@@ -791,13 +802,19 @@ def muat_sumber_data() -> dict:
     rt["target_resi"] = pd.to_numeric(rt["target_resi"], errors="coerce").fillna(0)
 
     api_data = tarik_api_apps_script()
-    if api_data and api_data.get("fact_shipment"):
+    if api_data and api_data.get("ok") and api_data.get("fact_shipment"):
         hasil_api = bangun_data_dari_api(api_data, rt)
         if hasil_api is not None:
             return hasil_api
 
+    if api_data is None:
+        src_lbl = "Data Warehouse lokal"
+    elif api_data.get("ok"):
+        src_lbl = "DW lokal (API belum ETL)"
+    else:
+        src_lbl = f"DW lokal (API: {api_data.get('error', 'gagal')})"
     meta_sync = {
-        "source": "DW lokal (API belum ETL)" if api_data else "Data Warehouse lokal",
+        "source": src_lbl,
         "last_sync": dt.datetime.fromtimestamp(DW_PATH.stat().st_mtime).strftime("%Y-%m-%d %H:%M") if DW_PATH.exists() else "-",
         "api_connected": False,
     }
@@ -1288,13 +1305,15 @@ with tab1:
     with c_l:
         # Menggambar grafik realisasi terfilter vs target bertahap Q4 secara dinamis
         bln_q3 = df_tx_flt.groupby("bulan_key", as_index=False).agg(omzet=("omzet_bersih_rp", "sum")).sort_values("bulan_key")
-        peta_bln_lbl = {"2026-07": "Jul", "2026-08": "Agt", "2026-09": "Sep"}
+        label_x_bul = {"2026-07": "Jul", "2026-08": "Agt", "2026-09": "Sep", "2026-10": "Okt", "2026-11": "Nov", "2026-12": "Des"}
         q3_keys = sorted(bln_q3["bulan_key"].tolist()) if not bln_q3.empty else ["2026-07", "2026-08", "2026-09"]
         q4_m = target_cfg.get("q4_2026_realistic_targets", {}).get("months", [])
-        labels_x = [peta_bln_lbl.get(k, k) for k in q3_keys] + [m["bulan"][:3] + "*" for m in q4_m]
-        vals_akt = list(bln_q3["omzet"] / 1e6) + [None] * len(q4_m) if not bln_q3.empty else [0.0] * len(q3_keys) + [None] * len(q4_m)
-        vals_tgt_q4 = [None] * len(q3_keys) + [m["target_omzet_rp"] / 1e6 for m in q4_m]
+        q4_unik = [m for m in q4_m if f"2026-{ {'Oktober':'10','November':'11','Desember':'12'}.get(m['bulan'].split()[0],'') }" not in q3_keys]
+        labels_x = [label_x_bul.get(k, k) for k in q3_keys] + [m["bulan"][:3] + "*" for m in q4_unik]
+        vals_akt = list(bln_q3["omzet"] / 1e6) + [None] * len(q4_unik) if not bln_q3.empty else [0.0] * len(q3_keys) + [None] * len(q4_unik)
+        vals_tgt_q4 = [None] * len(q3_keys) + [m["target_omzet_rp"] / 1e6 for m in q4_unik]
         y_max_t = max(118.0, max([v for v in vals_akt if v is not None] + [102.0]) * 1.15)
+        peta_bln_lbl = label_x_bul
 
         fig_t = go.Figure()
         fig_t.add_trace(go.Bar(
