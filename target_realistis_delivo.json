@@ -1,0 +1,41 @@
+{
+  "brand": "Delivo Solo (delivo.id)",
+  "address": "Jl. K.H. Ahmad Dahlan No. 22, Keprabon, Kec. Banjarsari, Kota Surakarta, Jawa Tengah 57133",
+  "data_period": "2026-07-01 s.d. 2026-09-30 (Q3 2026, 92 hari)",
+  "market_benchmarks": {
+    "bps_transport_pergudangan_2025_c_to_c_pct": 8.78,
+    "bps_transport_pergudangan_q4_2025_yoy_pct": 8.98,
+    "bps_transport_pergudangan_q1_2026_yoy_pct": 8.04,
+    "bps_transport_pergudangan_q2_2026_yoy_pct": 5.65,
+    "cep_indonesia_market_usd_bn": "6.3 - 6.4",
+    "cep_indonesia_cagr_pct": "7.6 - 9.0",
+    "agency_quarantine_cancel_target_pct": 2.0,
+    "agency_vip_retention_target_pct": 90.0,
+    "first_mile_manifest_sla_hours": 2
+  },
+  "q3_actual_vs_target": {
+    "target_omzet_bulanan_rp": 85000000,
+    "target_resi_bulanan": 1700,
+    "months": [
+      {"bulan": "Juli 2026", "omzet_rp": 71987570, "resi": 1659, "avg_ticket_rp": 43392, "capaian_pct": 84.69},
+      {"bulan": "Agustus 2026", "omzet_rp": 77483423, "resi": 1661, "avg_ticket_rp": 46649, "capaian_pct": 91.16},
+      {"bulan": "September 2026", "omzet_rp": 93178553, "resi": 1772, "avg_ticket_rp": 52584, "capaian_pct": 109.62}
+    ],
+    "total_q3_omzet_rp": 242649546,
+    "total_q3_resi": 5092,
+    "avg_monthly_omzet_rp": 80883182,
+    "avg_monthly_resi": 1697.3
+  },
+  "q4_2026_realistic_targets": {
+    "rationale": "Target bertahap (stepped) mengikuti musiman Q4 (10.10, 11.11, 12.12/Nataru), momentum Q3 Delivo (+29,4% Jul->Sep, avg ticket naik ke Rp 52.584), serta benchmark makro BPS (5,65%-8,98% YoY) dan CAGR CEP Indonesia (7,6%-9,0%).",
+    "months": [
+      {"bulan": "Oktober 2026", "target_omzet_rp": 90000000, "target_resi": 1780, "mom_note": "Konservatif pasca puncak Sep (+11,3% vs avg Q3)", "katalis": "Harbolnas 10.10 & normalisasi pasca Sep"},
+      {"bulan": "November 2026", "target_omzet_rp": 95000000, "target_resi": 1860, "mom_note": "+5,6% MoM vs Okt", "katalis": "Harbolnas 11.11 & restok akhir tahun"},
+      {"bulan": "Desember 2026", "target_omzet_rp": 102000000, "target_resi": 1980, "mom_note": "+7,4% MoM vs Nov", "katalis": "12.12 & puncak Nataru (BPS Q4: 8,98% YoY)"}
+    ],
+    "total_q4_target_omzet_rp": 287000000,
+    "total_q4_target_resi": 5620,
+    "growth_vs_q3_omzet_pct": 18.28,
+    "growth_vs_q3_resi_pct": 10.37
+  }
+}
