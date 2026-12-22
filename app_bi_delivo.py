@@ -765,6 +765,15 @@ def bangun_data_dari_api(api_data: dict, rt_fallback: pd.DataFrame) -> dict | No
     dl = df_tx[["nama_layanan", "kategori_layanan"]].drop_duplicates().reset_index(drop=True)
     dl["layanan_key"] = dl.index + 1
 
+    rt_api_rows = api_data.get("ref_target") or []
+    rt_use = rt_fallback
+    if rt_api_rows:
+        df_rt_api = pd.DataFrame(rt_api_rows)
+        if "bulan_key" in df_rt_api.columns and "target_omzet_rp" in df_rt_api.columns:
+            df_rt_api["target_omzet_rp"] = pd.to_numeric(df_rt_api["target_omzet_rp"], errors="coerce").fillna(0)
+            df_rt_api["target_resi"] = pd.to_numeric(df_rt_api.get("target_resi", 0), errors="coerce").fillna(0)
+            rt_use = df_rt_api
+
     meta_raw = api_data.get("meta") or {}
     raw_iso = str(meta_raw.get("last_sync_iso", ""))
     try:
@@ -773,7 +782,7 @@ def bangun_data_dari_api(api_data: dict, rt_fallback: pd.DataFrame) -> dict | No
         last_sync_wib = raw_iso[:16].replace("T", " ") if raw_iso else "-"
     return {
         "meta": {
-            "source": "Google Sheets (Batch API)",
+            "source": "Google Sheets (3-Tier Batch)",
             "last_sync": last_sync_wib,
             "api_connected": True,
         },
@@ -783,7 +792,7 @@ def bangun_data_dari_api(api_data: dict, rt_fallback: pd.DataFrame) -> dict | No
         "dim_kurir": dk,
         "dim_shipper": ds,
         "dim_layanan": dl,
-        "ref_target": rt_fallback,
+        "ref_target": rt_use,
         "quarantine": quar,
         "peak_hours": df_peak,
         "rekon": pd.DataFrame([{"Pemeriksaan": "FACT_SHIPMENT (Batch API)", "Sumber A": len(df_tx), "Sumber B": int(meta_raw.get("valid_count", len(df_tx))), "Selisih": len(df_tx) - int(meta_raw.get("valid_count", len(df_tx)))}]),

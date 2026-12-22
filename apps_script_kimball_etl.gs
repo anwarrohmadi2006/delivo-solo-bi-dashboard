@@ -3,13 +3,11 @@
  * Arsitektur: Google Sheets (Raw Input) -> Batch ETL (LockService) -> Kimball Mart -> doPost(e) -> Streamlit
  */
 
-// Menyimpan konfigurasi ID file Google Sheets dan Google Drive referensi
+// Menyimpan konfigurasi tiga Google Sheets asli terpisah: Raw (baca-saja), Staging, dan Data Warehouse
 const CONFIG = {
-  RAW_SPREADSHEET_ID: "1flBjzknQ4RYXNm_xNtq_7F0b8o-pyuXm0zMe8TAPngs",
-  // Catatan: kedua file di bawah masih berformat .xlsx di Drive; ubah ke Google Sheets asli bila ingin ditulis langsung oleh Apps Script
-  STAGING_FILE_ID: "1Epj_BHuV6373A_E6Q8ahw-d99k3ZEt3Y",
-  DW_FILE_ID: "1ma3DKqWQVQzxy61ePZZzQosUtU7k6xUx",
-  TARGET_SPREADSHEET_ID: "1flBjzknQ4RYXNm_xNtq_7F0b8o-pyuXm0zMe8TAPngs",
+  RAW_SPREADSHEET_ID: "1flBjzknQ4RYXNm_xNtq_7F0b8o-pyuXm0zMe8TAPngs",      // Baca-saja, jangan diubah
+  STAGING_SPREADSHEET_ID: "12zNpl7uiRO3fFvl2VHSMfMHzZrE_bBkUMhLL_Ssenls",  // Tujuan tab ETL_QUARANTINE
+  DW_SPREADSHEET_ID: "1QZDzKd5YlJj87V3UU2ZzTAZ-aHHNjVlLlmyihMNgvic",       // Tujuan tab ETL_FACT_SHIPMENT, ETL_FACT_DAILY, META_SYNC
 };
 
 // Membuka spreadsheet sumber atau tujuan dengan fallback ke file aktif bila terikat (container-bound)
@@ -33,8 +31,10 @@ function runKimballETL() {
     throw new Error("Proses ETL sedang berjalan oleh pemicu lain.");
   }
   try {
+    // Membuka Raw hanya untuk membaca; menulis hasil ETL hanya ke Staging dan Data Warehouse
     const ssRaw = bukaSpreadsheetAman(CONFIG.RAW_SPREADSHEET_ID);
-    const ssDest = bukaSpreadsheetAman(CONFIG.TARGET_SPREADSHEET_ID);
+    const ssStaging = bukaSpreadsheetAman(CONFIG.STAGING_SPREADSHEET_ID);
+    const ssDW = bukaSpreadsheetAman(CONFIG.DW_SPREADSHEET_ID);
     const hasilValid = [];
     const hasilKarantina = [];
     const petaPengirim = {};
@@ -153,17 +153,17 @@ function runKimballETL() {
       return [a.tgl, a.kurir, a.resi, a.omzet, Math.round(a.berat * 100) / 100, bulkSet.has(k) ? 1 : 0, a.big];
     });
 
-    // Menulis seluruh hasil ke tab Star Schema dalam satu batch setValues
-    tulisBatchSheet(ssDest, "FACT_SHIPMENT", ["tanggal", "kurir", "resi_id", "shipper_key", "nama_pengirim_clean", "layanan_clean", "berat_kg", "omzet_bersih_rp", "is_big_cargo", "jam"], hasilValid);
-    tulisBatchSheet(ssDest, "FACT_DAILY", ["tanggal", "kurir", "total_resi", "total_omzet_rp", "total_berat_kg", "has_bulk", "has_big_cargo"], dailyRows);
-    tulisBatchSheet(ssDest, "QUARANTINE", ["kurir", "baris_sumber", "resi_id", "tanggal", "nama_pengirim_clean", "layanan", "berat_kg", "ongkir_rp", "status", "rule_id", "alasan"], hasilKarantina);
-    tulisBatchSheet(ssDest, "META_SYNC", ["last_sync_iso", "valid_count", "quarantine_count", "total_omzet_rp"], [[new Date().toISOString(), hasilValid.length, hasilKarantina.length, hasilValid.reduce((s, x) => s + x[7], 0)]]);
+    // Menulis hasil ETL ke tab khusus agar seluruh tab rumus asli di Staging dan DW tetap utuh
+    tulisBatchSheet(ssStaging, "ETL_QUARANTINE", ["kurir", "baris_sumber", "resi_id", "tanggal", "nama_pengirim_clean", "layanan", "berat_kg", "ongkir_rp", "status", "rule_id", "alasan"], hasilKarantina);
+    tulisBatchSheet(ssDW, "ETL_FACT_SHIPMENT", ["tanggal", "kurir", "resi_id", "shipper_key", "nama_pengirim_clean", "layanan_clean", "berat_kg", "omzet_bersih_rp", "is_big_cargo", "jam"], hasilValid);
+    tulisBatchSheet(ssDW, "ETL_FACT_DAILY", ["tanggal", "kurir", "total_resi", "total_omzet_rp", "total_berat_kg", "has_bulk", "has_big_cargo"], dailyRows);
+    tulisBatchSheet(ssDW, "META_SYNC", ["last_sync_iso", "valid_count", "quarantine_count", "total_omzet_rp", "raw_id", "staging_id", "dw_id"], [[new Date().toISOString(), hasilValid.length, hasilKarantina.length, hasilValid.reduce((s, x) => s + x[7], 0), CONFIG.RAW_SPREADSHEET_ID, CONFIG.STAGING_SPREADSHEET_ID, CONFIG.DW_SPREADSHEET_ID]]);
   } finally {
     lock.releaseLock();
   }
 }
 
-// Melayani endpoint API baca-saja (doPost) dengan validasi token PropertiesService (batch full sync)
+// Melayani endpoint API baca-saja (doPost) dari Staging dan Data Warehouse dengan token PropertiesService
 function doPost(e) {
   try {
     const body = JSON.parse((e.postData && e.postData.contents) || "{}");
@@ -171,13 +171,23 @@ function doPost(e) {
     if (!secretToken || body.token !== secretToken) {
       return ContentService.createTextOutput(JSON.stringify({ ok: false, error: "Unauthorized" })).setMimeType(ContentService.MimeType.JSON);
     }
-    const ss = bukaSpreadsheetAman(CONFIG.TARGET_SPREADSHEET_ID);
-    const meta = bacaSheetJson(ss, "META_SYNC");
-    const factShipment = bacaSheetJson(ss, "FACT_SHIPMENT");
-    const factDaily = bacaSheetJson(ss, "FACT_DAILY");
-    const quarantine = bacaSheetJson(ss, "QUARANTINE");
+    const ssStaging = bukaSpreadsheetAman(CONFIG.STAGING_SPREADSHEET_ID);
+    const ssDW = bukaSpreadsheetAman(CONFIG.DW_SPREADSHEET_ID);
+    const meta = bacaSheetJson(ssDW, "META_SYNC");
+    const factShipment = bacaSheetJson(ssDW, "ETL_FACT_SHIPMENT");
+    const factDaily = bacaSheetJson(ssDW, "ETL_FACT_DAILY");
+    const quarantine = bacaSheetJson(ssStaging, "ETL_QUARANTINE");
+    const refTarget = bacaSheetJson(ssDW, "REF_TARGET_BULANAN");
     return ContentService.createTextOutput(
-      JSON.stringify({ ok: true, mode: "batch_full_sync", meta: meta[0] || {}, fact_shipment: factShipment, fact_daily: factDaily, quarantine: quarantine })
+      JSON.stringify({
+        ok: true,
+        mode: "batch_3tier_sync",
+        meta: meta[0] || {},
+        fact_shipment: factShipment,
+        fact_daily: factDaily,
+        quarantine: quarantine,
+        ref_target: refTarget,
+      })
     ).setMimeType(ContentService.MimeType.JSON);
   } catch (err) {
     return ContentService.createTextOutput(JSON.stringify({ ok: false, error: String(err) })).setMimeType(ContentService.MimeType.JSON);
