@@ -60,21 +60,23 @@ function runKimballETL() {
         const kosong = row.every((c) => c === "" || c === null);
         if (kosong) continue;
 
-        let resiId = "", tgl = null, pengirim = "", layanan = "REGULER", berat = 0, ongkir = 0, status = "VALID";
+        let resiId = "", tgl = null, jam = "", pengirim = "", layanan = "REGULER", berat = 0, ongkir = 0, status = "VALID";
         if (cfg.mode === "lion") {
           resiId = String(row[0] || "").trim();
           tgl = parseTanggalAman(row[1]);
+          jam = tgl ? tgl.getHours() : "";
           pengirim = normalisasiPengirim(row[4]);
           layanan = String(row[12] || "REGPACK").trim().toUpperCase();
-          berat = Number(row[14] || 0);
-          ongkir = Number(row[17] || 0);
-          status = String(row[18] || "VALID").trim().toUpperCase();
+          berat = Number(row[15] || 0);
+          ongkir = Number(row[16] || 0);
+          status = String(row[17] || "VALID").trim().toUpperCase();
           if (status === "CNX" || status === "MISSING") {
             hasilKarantina.push([cfg.nama, r + 1, resiId, formatTanggal(tgl), pengirim, layanan, berat, ongkir, status, "V02", "Status batal/hilang"]);
             continue;
           }
         } else if (cfg.mode === "wahana") {
           tgl = parseTanggalAman(row[0]);
+          jam = tgl ? tgl.getHours() : "";
           resiId = String(row[1] || "").trim();
           status = String(row[2] || "").trim();
           pengirim = normalisasiPengirim(row[4]);
@@ -87,6 +89,7 @@ function runKimballETL() {
         } else if (cfg.mode === "tiki") {
           resiId = String(row[0] || "").trim();
           tgl = parseTanggalAman(row[1]);
+          jam = tgl ? tgl.getHours() : "";
           layanan = String(row[3] || "REG").trim().toUpperCase();
           berat = Number(row[5] || 0);
           pengirim = normalisasiPengirim(row[6]);
@@ -113,13 +116,13 @@ function runKimballETL() {
           ongkir = Number(row[2] || 0);
         }
 
-        if (!tgl || ongkir <= 0) {
-          hasilKarantina.push([cfg.nama, r + 1, resiId, formatTanggal(tgl), pengirim, layanan, berat, ongkir, status, "V03/V04", "Tanggal atau ongkir tidak valid"]);
+        if (!tgl || ongkir <= 0 || isNaN(ongkir)) {
+          hasilKarantina.push([cfg.nama, r + 1, resiId, formatTanggal(tgl), pengirim, layanan, berat, ongkir || 0, status, "V03/V04", "Tanggal atau ongkir tidak valid"]);
           continue;
         }
         if (!petaPengirim[pengirim]) petaPengirim[pengirim] = nextShipperKey++;
         const isBigCargo = berat >= 10 || ongkir >= 1000000 ? 1 : 0;
-        hasilValid.push([formatTanggal(tgl), cfg.nama, resiId, petaPengirim[pengirim], pengirim, layanan, berat, ongkir, isBigCargo]);
+        hasilValid.push([formatTanggal(tgl), cfg.nama, resiId, petaPengirim[pengirim], pengirim, layanan, berat, ongkir, isBigCargo, jam]);
       }
     });
 
@@ -151,7 +154,7 @@ function runKimballETL() {
     });
 
     // Menulis seluruh hasil ke tab Star Schema dalam satu batch setValues
-    tulisBatchSheet(ssDest, "FACT_SHIPMENT", ["tanggal", "kurir", "resi_id", "shipper_key", "nama_pengirim_clean", "layanan_clean", "berat_kg", "omzet_bersih_rp", "is_big_cargo"], hasilValid);
+    tulisBatchSheet(ssDest, "FACT_SHIPMENT", ["tanggal", "kurir", "resi_id", "shipper_key", "nama_pengirim_clean", "layanan_clean", "berat_kg", "omzet_bersih_rp", "is_big_cargo", "jam"], hasilValid);
     tulisBatchSheet(ssDest, "FACT_DAILY", ["tanggal", "kurir", "total_resi", "total_omzet_rp", "total_berat_kg", "has_bulk", "has_big_cargo"], dailyRows);
     tulisBatchSheet(ssDest, "QUARANTINE", ["kurir", "baris_sumber", "resi_id", "tanggal", "nama_pengirim_clean", "layanan", "berat_kg", "ongkir_rp", "status", "rule_id", "alasan"], hasilKarantina);
     tulisBatchSheet(ssDest, "META_SYNC", ["last_sync_iso", "valid_count", "quarantine_count", "total_omzet_rp"], [[new Date().toISOString(), hasilValid.length, hasilKarantina.length, hasilValid.reduce((s, x) => s + x[7], 0)]]);
@@ -160,7 +163,7 @@ function runKimballETL() {
   }
 }
 
-// Melayani endpoint API baca-saja (doPost) dengan validasi token PropertiesService
+// Melayani endpoint API baca-saja (doPost) dengan validasi token PropertiesService (batch full sync)
 function doPost(e) {
   try {
     const body = JSON.parse((e.postData && e.postData.contents) || "{}");
@@ -170,10 +173,11 @@ function doPost(e) {
     }
     const ss = bukaSpreadsheetAman(CONFIG.TARGET_SPREADSHEET_ID);
     const meta = bacaSheetJson(ss, "META_SYNC");
+    const factShipment = bacaSheetJson(ss, "FACT_SHIPMENT");
     const factDaily = bacaSheetJson(ss, "FACT_DAILY");
     const quarantine = bacaSheetJson(ss, "QUARANTINE");
     return ContentService.createTextOutput(
-      JSON.stringify({ ok: true, meta: meta[0] || {}, fact_daily: factDaily, quarantine: quarantine })
+      JSON.stringify({ ok: true, mode: "batch_full_sync", meta: meta[0] || {}, fact_shipment: factShipment, fact_daily: factDaily, quarantine: quarantine })
     ).setMimeType(ContentService.MimeType.JSON);
   } catch (err) {
     return ContentService.createTextOutput(JSON.stringify({ ok: false, error: String(err) })).setMimeType(ContentService.MimeType.JSON);

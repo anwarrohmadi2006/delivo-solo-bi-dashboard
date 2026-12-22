@@ -541,17 +541,29 @@ def cek_password_gate() -> bool:
         return True
     if st.session_state.get("auth_ok"):
         return True
-    st.markdown('<div class="page-title">Masuk ke Dashboard Delivo Solo</div>', unsafe_allow_html=True)
-    st.markdown('<div class="page-sub">Masukkan kata sandi presentasi untuk membuka ringkasan operasional</div>', unsafe_allow_html=True)
-    with st.form("form_login"):
-        masukan = st.text_input("Kata sandi", type="password")
-        kirim = st.form_submit_button("Masuk")
-        if kirim:
-            if hmac.compare_digest(masukan, pwd_rahasia):
-                st.session_state["auth_ok"] = True
-                st.rerun()
-            else:
-                st.error("Kata sandi tidak sesuai")
+
+    st.markdown("<div style='height:8vh;'></div>", unsafe_allow_html=True)
+    _, col_mid, _ = st.columns([1.2, 1.35, 1.2])
+    with col_mid:
+        logo_aktif = LOGO_SHARP_PATH if LOGO_SHARP_PATH.exists() else LOGO_FALLBACK_PATH
+        if logo_aktif.exists():
+            st.image(str(logo_aktif), width=230)
+        st.markdown(
+            '<div class="plain-note" style="padding:24px 26px;margin-top:14px;">'
+            '<div style="font-size:1.25rem;font-weight:600;color:#111827;margin-bottom:4px;">Akses Dashboard Delivo Solo</div>'
+            '<div style="font-size:0.85rem;color:#6B7280;">Masukkan kata sandi untuk membuka laporan Business Intelligence dan Decision Support System.</div>'
+            '</div>',
+            unsafe_allow_html=True,
+        )
+        with st.form("form_login"):
+            masukan = st.text_input("Kata sandi", type="password", placeholder="Masukkan kata sandi")
+            kirim = st.form_submit_button("Masuk ke Dashboard", width="stretch")
+            if kirim:
+                if hmac.compare_digest(masukan, pwd_rahasia):
+                    st.session_state["auth_ok"] = True
+                    st.rerun()
+                else:
+                    st.error("Kata sandi tidak sesuai")
     return False
 
 
@@ -665,19 +677,130 @@ def baca_sheet_df(path_xlsx: Path, nama_sheet: str) -> pd.DataFrame:
     return pd.DataFrame(rows[1:], columns=rows[0])
 
 
-# Memuat seluruh tabel Kimball Data Warehouse dari Kelompok H atau API Apps Script
+# Membangun seluruh tabel analitik langsung dari payload JSON batch Apps Script
+def bangun_data_dari_api(api_data: dict, rt_fallback: pd.DataFrame) -> dict | None:
+    fs_rows = api_data.get("fact_shipment") or []
+    if not fs_rows:
+        return None
+    fs = pd.DataFrame(fs_rows)
+    if fs.empty or "tanggal" not in fs.columns or "omzet_bersih_rp" not in fs.columns:
+        return None
+
+    fs["tanggal"] = pd.to_datetime(fs["tanggal"], errors="coerce")
+    fs = fs.dropna(subset=["tanggal"]).copy()
+    fs["nama_kurir"] = fs["kurir"].astype(str).str.strip()
+    fs["nama_pengirim_clean"] = fs["nama_pengirim_clean"].astype(str).str.strip()
+    fs["nama_layanan"] = fs["layanan_clean"].astype(str).str.strip()
+    fs["jumlah_resi"] = 1
+    fs["berat_kg"] = pd.to_numeric(fs["berat_kg"], errors="coerce").fillna(0.0)
+    fs["omzet_bersih_rp"] = pd.to_numeric(fs["omzet_bersih_rp"], errors="coerce").fillna(0).astype(int)
+    fs["is_big_cargo"] = pd.to_numeric(fs.get("is_big_cargo", 0), errors="coerce").fillna(0).astype(int)
+    fs["waktu_key"] = fs["tanggal"].dt.strftime("%Y%m%d").astype(int)
+
+    # Menghitung segmen pengirim sesuai aturan DIM_SHIPPER (VIP >=50, Aktif 10-49, Reguler <10)
+    cnt_shipper = fs.groupby("nama_pengirim_clean")["jumlah_resi"].sum()
+    peta_segmen = cnt_shipper.apply(lambda n: "VIP" if n >= 50 else ("Aktif" if n >= 10 else "Reguler"))
+    fs["segmen_pengirim"] = fs["nama_pengirim_clean"].map(peta_segmen).fillna("Reguler")
+    daftar_shipper = sorted(fs["nama_pengirim_clean"].unique().tolist())
+    peta_sk = {nama: i + 1 for i, nama in enumerate(daftar_shipper)}
+    fs["shipper_key"] = fs["nama_pengirim_clean"].map(peta_sk).astype(int)
+
+    peta_kk = {k: i + 1 for i, k in enumerate(URUTAN_KURIR)}
+    fs["kurir_key"] = fs["nama_kurir"].map(peta_kk).fillna(99).astype(int)
+    fs["kategori_segmen"] = fs["nama_kurir"]
+    fs["kategori_layanan"] = fs["nama_layanan"]
+
+    peta_hari = {0: "Senin", 1: "Selasa", 2: "Rabu", 3: "Kamis", 4: "Jumat", 5: "Sabtu", 6: "Minggu"}
+    peta_bln = {1: "Januari", 2: "Februari", 3: "Maret", 4: "April", 5: "Mei", 6: "Juni", 7: "Juli", 8: "Agustus", 9: "September", 10: "Oktober", 11: "November", 12: "Desember"}
+    tgl_range = pd.date_range(fs["tanggal"].min(), fs["tanggal"].max(), freq="D")
+    dw_t = pd.DataFrame({"tanggal": tgl_range})
+    dw_t["waktu_key"] = dw_t["tanggal"].dt.strftime("%Y%m%d").astype(int)
+    dw_t["bulan"] = dw_t["tanggal"].dt.month
+    dw_t["nama_bulan"] = dw_t["bulan"].map(peta_bln)
+    dw_t["bulan_key"] = dw_t["tanggal"].dt.strftime("%Y-%m")
+    dw_t["minggu_ke"] = dw_t["tanggal"].dt.isocalendar().week.astype(int)
+    dw_t["nama_hari"] = dw_t["tanggal"].dt.dayofweek.map(peta_hari)
+    dw_t["is_weekend"] = (dw_t["tanggal"].dt.dayofweek >= 5).astype(int)
+
+    df_tx = fs.merge(dw_t[["waktu_key", "bulan", "nama_bulan", "minggu_ke", "nama_hari", "is_weekend", "bulan_key"]], on="waktu_key", how="left")
+    daily_raw = df_tx.groupby("waktu_key", as_index=False).agg(
+        total_resi=("jumlah_resi", "sum"),
+        total_omzet_rp=("omzet_bersih_rp", "sum"),
+        total_berat_kg=("berat_kg", "sum"),
+        big_cargo_cnt=("is_big_cargo", "sum"),
+    )
+    df_daily = dw_t.merge(daily_raw, on="waktu_key", how="left").fillna(0).sort_values("tanggal").reset_index(drop=True)
+    df_daily["omzet_juta"] = df_daily["total_omzet_rp"] / 1e6
+    df_daily["is_holiday"] = df_daily["tanggal"].dt.strftime("%Y-%m-%d").isin(HARI_LIBUR_Q3).astype(int)
+    df_daily["has_big_cargo"] = (df_daily["big_cargo_cnt"] > 0).astype(int)
+
+    # Menyusun data jam sibuk dari kolom jam hasil batch ETL Apps Script
+    df_peak = pd.DataFrame(columns=["tanggal", "jam", "jumlah_booking", "ekspedisi"])
+    if "jam" in fs.columns:
+        fs_jam = fs.copy()
+        fs_jam["jam_num"] = pd.to_numeric(fs_jam["jam"], errors="coerce")
+        fs_jam = fs_jam.dropna(subset=["jam_num"])
+        if not fs_jam.empty:
+            fs_jam["jam"] = fs_jam["jam_num"].astype(int)
+            df_peak = fs_jam.groupby(["tanggal", "jam", "nama_kurir"], as_index=False).size().rename(columns={"nama_kurir": "ekspedisi", "size": "jumlah_booking"})
+
+    quar_rows = api_data.get("quarantine") or []
+    quar = pd.DataFrame(quar_rows)
+    if not quar.empty:
+        if "status" in quar.columns and "status_kiriman" not in quar.columns:
+            quar["status_kiriman"] = quar["status"]
+        if "ongkir_rp" in quar.columns:
+            quar["ongkir_rp"] = pd.to_numeric(quar["ongkir_rp"], errors="coerce").fillna(0)
+        if "tanggal" in quar.columns:
+            quar["tanggal_dt"] = pd.to_datetime(quar["tanggal"], errors="coerce")
+
+    dk = pd.DataFrame([{"kurir_key": i + 1, "nama_kurir": k, "kategori_segmen": k} for i, k in enumerate(URUTAN_KURIR)])
+    ds = pd.DataFrame([{"shipper_key": peta_sk[n], "nama_pengirim_clean": n, "segmen_pengirim": peta_segmen[n]} for n in daftar_shipper])
+    dl = df_tx[["nama_layanan", "kategori_layanan"]].drop_duplicates().reset_index(drop=True)
+    dl["layanan_key"] = dl.index + 1
+
+    meta_raw = api_data.get("meta") or {}
+    return {
+        "meta": {
+            "source": "Google Sheets (Batch API)",
+            "last_sync": str(meta_raw.get("last_sync_iso", "-"))[:16].replace("T", " "),
+            "api_connected": True,
+        },
+        "tx": df_tx,
+        "daily": df_daily,
+        "dim_waktu": dw_t,
+        "dim_kurir": dk,
+        "dim_shipper": ds,
+        "dim_layanan": dl,
+        "ref_target": rt_fallback,
+        "quarantine": quar,
+        "peak_hours": df_peak,
+        "rekon": pd.DataFrame([{"Pemeriksaan": "FACT_SHIPMENT (Batch API)", "Sumber A": len(df_tx), "Sumber B": int(meta_raw.get("valid_count", len(df_tx))), "Selisih": len(df_tx) - int(meta_raw.get("valid_count", len(df_tx)))}]),
+    }
+
+
+# Memuat seluruh tabel Kimball Data Warehouse dari API Batch Google Sheets atau cadangan Excel lokal
 @st.cache_data(ttl=300)
 def muat_sumber_data() -> dict:
+    rt = baca_sheet_df(DW_PATH, "REF_TARGET_BULANAN") if DW_PATH.exists() else pd.DataFrame([
+        {"bulan_key": "2026-07", "nama_bulan": "Juli", "target_omzet_rp": 85000000, "target_resi": 1700},
+        {"bulan_key": "2026-08", "nama_bulan": "Agustus", "target_omzet_rp": 85000000, "target_resi": 1700},
+        {"bulan_key": "2026-09", "nama_bulan": "September", "target_omzet_rp": 85000000, "target_resi": 1700},
+    ])
+    rt["target_omzet_rp"] = pd.to_numeric(rt["target_omzet_rp"], errors="coerce").fillna(0)
+    rt["target_resi"] = pd.to_numeric(rt["target_resi"], errors="coerce").fillna(0)
+
     api_data = tarik_api_apps_script()
+    if api_data and api_data.get("fact_shipment"):
+        hasil_api = bangun_data_dari_api(api_data, rt)
+        if hasil_api is not None:
+            return hasil_api
+
     meta_sync = {
-        "source": "Data Warehouse lokal",
+        "source": "DW lokal (API belum ETL)" if api_data else "Data Warehouse lokal",
         "last_sync": dt.datetime.fromtimestamp(DW_PATH.stat().st_mtime).strftime("%Y-%m-%d %H:%M") if DW_PATH.exists() else "-",
         "api_connected": False,
     }
-    if api_data and api_data.get("meta"):
-        meta_sync["source"] = "Apps Script API (doPost)"
-        meta_sync["last_sync"] = str(api_data["meta"].get("last_sync_iso", meta_sync["last_sync"]))[:16].replace("T", " ")
-        meta_sync["api_connected"] = True
 
     fs = baca_sheet_df(DW_PATH, "FACT_SHIPMENT")
     fd = baca_sheet_df(DW_PATH, "FACT_DAILY")
@@ -1010,6 +1133,10 @@ with st.sidebar:
         f'</div>',
         unsafe_allow_html=True,
     )
+    if st.session_state.get("auth_ok"):
+        if st.button("Keluar (Kunci dashboard)", width="stretch"):
+            st.session_state["auth_ok"] = False
+            st.rerun()
 
 # Menerapkan filter tanggal untuk target total usaha yang terkunci serta filter penuh untuk analitik dinamis
 mask_tgl_tx = (df_tx["tanggal"].dt.date >= d_awal) & (df_tx["tanggal"].dt.date <= d_akhir)
